@@ -1,9 +1,34 @@
+/*
+  Генератор систем переписывания строк (SRS) для варианта 4:
+  образцы с единственной переменной, рефал-стиль (приоритет правил сверху вниз).
+
+  Вход (stdin): правила вида ^P1$ = ^P2$ (по одному на строку).
+  Выход (stdout): правила SRS вида левая -> правая.
+
+  Формат рабочей строки во время шага переписывания:
+    !@STATE;:исходное_слово#результат$
+  Управляющие обозначения:
+    @STATE;   — текущее состояние (в начале строки);
+    @OP-...;  — активная операция над словом и метками;
+    @RET-...; — код возврата операции к текущему состоянию.
+  Метки и указатели на исходном слове:
+    A, Z — границы первого вхождения переменной X;
+    P    — указатель проверки слова;
+    H    — вспомогательный указатель (подсчёт длины, сравнение, копирование).
+  Совпавшие константные буквы левой части временно заменяются на пометки из TagTable.
+*/
+
+/* Чтение и разбор правил */
+
 $ENTRY Go {
-  = <Generate 0 <Lower 0 <Rules 0 <PruneRules <ReadRules <Card>>>>>>;
+  , <PruneRules () <ReadRules <Card>>> : {
+    = ;
+    e.Rules = <Generate (e.Rules) <Lower 0 None <Rules 0 () e.Rules>>>;
+  };
 }
 
 ReadRules {
-  0 =;
+  0 = ;
   e.Line 0 = <ParseLine <Trim e.Line>>;
   e.Line = <ParseLine <Trim e.Line>> <ReadRules <Card>>;
 }
@@ -11,6 +36,7 @@ ReadRules {
 Trim {
   ' ' e.Text = <Trim e.Text>;
   '\t' e.Text = <Trim e.Text>;
+  '\r' e.Text = <Trim e.Text>;
   e.Text ' ' = <Trim e.Text>;
   e.Text '\t' = <Trim e.Text>;
   e.Text '\r' = <Trim e.Text>;
@@ -18,7 +44,7 @@ Trim {
 }
 
 ParseLine {
-  =;
+  = ;
   e.Left '=' e.Right,
     <Trim e.Left> : '^' e.Pattern '$',
     <Trim e.Right> : '^' e.Result '$',
@@ -34,13 +60,13 @@ Variable {
     <Letters> : e.Before s.Char e.After
     = <Variable e.Rest>;
   s.Char e.Rest,
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZ' : e.Before s.Char e.After
+    <UpperLetters> : e.Before s.Char e.After
     = s.Char;
   e.Invalid = <Invalid>;
 }
 
 Normalize {
-  s.Variable =;
+  s.Variable = ;
   s.Variable s.Variable e.Rest = Var <Normalize s.Variable e.Rest>;
   s.Variable s.Char e.Rest,
     <Letters> : e.Before s.Char e.After
@@ -53,174 +79,510 @@ Invalid {
       <Exit 1>;
 }
 
-Label {
-  s.Rule e.Phase = 'R' <Symb s.Rule> e.Phase;
+/* Удаление перекрытых правил */
+
+PruneRules {
+  (e.Kept) = e.Kept;
+  (e.Kept) ((e.Left) (e.Right)) e.Rest,
+    <Covered (e.Left) e.Kept> : {
+      True = <PruneRules (e.Kept) e.Rest>;
+      False = <PruneRules (e.Kept ((e.Left) (e.Right))) e.Rest>;
+    };
 }
+
+Covered {
+  (e.Left) = False;
+  (e.Left) ((e.Earlier) (e.Right)) e.Rest,
+    <Subsumes (e.Earlier) (e.Left)> : {
+      True = True;
+      False = <Covered (e.Left) e.Rest>;
+    };
+}
+
+Subsumes {
+  (e.Left) (e.Left) = True;
+  (e.Prefix Var e.Suffix) (e.Left),
+    e.Left : e.Prefix e.Value e.Unused,
+    <Substitute (e.Value) e.Prefix Var e.Suffix> : e.Left
+    = True;
+  (e.Earlier) (e.Left) = False;
+}
+
+Substitute {
+  (e.Value) = ;
+  (e.Value) Var e.Rest = e.Value <Substitute (e.Value) e.Rest>;
+  (e.Value) s.Letter e.Rest = s.Letter <Substitute (e.Value) e.Rest>;
+}
+
+/* Перевод правил в последовательность операций */
 
 Rules {
-  s.Rule = (Label (<Label s.Rule 'I'>)) (Jump ('HALT'));
-  s.Rule ((e.Left) (e.Right)) e.Rest
-    = (Label (<Label s.Rule 'I'>))
-      <Restore s.Rule>
-      (Put 'P' '!')
-      <Match s.Rule e.Left>
-      (Label (<Label s.Rule 'WIN'>))
-      <Build s.Rule 0 <Reverse e.Right>>
-      (Publish)
-      <Rules <Add s.Rule 1> e.Rest>;
-}
-
-Restore {
-  0 =;
-  s.Rule = (Unmark);
+  s.Rule (e.Restore) = ;
+  s.Rule (e.Restore) ((e.Left) (e.Right)) e.Rest,
+    <Label s.Rule 'I'> : e.Init,
+    <Label s.Rule 'WIN'> : e.Win,
+    <Build s.Rule 0 <Reverse e.Right>> : e.Build,
+    e.Rest : {
+      = (Label (e.Init)) e.Restore (Put 'P' '!')
+        <Match s.Rule None (e.Win) e.Left>
+        (Label (e.Win)) e.Build (Publish);
+      e.More,
+        <Add (s.Rule) 1> : s.Next
+        = (Label (e.Init)) e.Restore (Put 'P' '!')
+          <Match s.Rule (<Label s.Next 'I'>) (e.Win) e.Left>
+          (Label (e.Win)) e.Build (Publish)
+          <Rules s.Next ((Unmark)) e.More>;
+    };
 }
 
 Match {
-  s.Rule e.Prefix Var e.Rest
-    = <MarkTail s.Rule 0 e.Prefix>
-      (Put 'A' 'P') (Put 'Z' 'A') (Put 'H' '!')
-      <SkipConstants (<Label <Add s.Rule 1> 'I'>) e.Prefix Var e.Rest>
-      (Label (<Label s.Rule 'DIV'>))
-      (AtEnd 'H' (<Label s.Rule 'DONE'>) (<Label s.Rule 'GROUP'>))
-      (Label (<Label s.Rule 'GROUP'>))
-      <SkipGroup (<Label <Add s.Rule 1> 'I'>) e.Prefix Var e.Rest>
-      (Step 'Z' (<Label <Add s.Rule 1> 'I'>))
-      (Jump (<Label s.Rule 'DIV'>))
-      (Label (<Label s.Rule 'DONE'>))
-      (Put 'P' 'Z')
-      <MarkTail s.Rule 0 e.Rest>
-      <CheckPeriod s.Rule e.Rest>;
-  s.Rule e.Constant
-    = <MarkTail s.Rule 0 e.Constant>
-      (AtEnd 'P' (<Label s.Rule 'WIN'>) (<Label <Add s.Rule 1> 'I'>));
+  s.Rule t.Fail (e.Win) e.Prefix Var e.Rest,
+    <Label s.Rule 'DIV'> : e.Div,
+    <Label s.Rule 'DONE'> : e.Done,
+    <Label s.Rule 'GROUP'> : e.Group,
+    <MarkConstants t.Fail e.Prefix>
+    (Put 'A' 'P') (Put 'Z' 'A') (Put 'H' '!')
+    <SkipSteps Const t.Fail e.Prefix Var e.Rest>
+    (Label (e.Div))
+    (AtEnd 'H' (e.Done) (e.Group))
+    (Label (e.Group))
+    <SkipSteps Vars t.Fail e.Prefix Var e.Rest>
+    (Step 'Z' t.Fail)
+    (Jump (e.Div))
+    (Label (e.Done))
+    (Put 'P' 'Z')
+    <MarkTail s.Rule 0 t.Fail e.Rest> : e.Setup,
+    e.Rest : {
+      e.Before Var e.After,
+        <Label s.Rule 'PERIOD'> : e.Period
+        = e.Setup
+          (Put 'H' 'A') (Put 'P' 'Z')
+          (Label (e.Period))
+          (CompareVisible 'H' 'P' (e.Win) t.Fail)
+          (Jump (e.Period));
+      e.Constant = e.Setup;
+    };
+  s.Rule t.Fail (e.Win) e.Constant
+    = <MarkConstants t.Fail e.Constant>
+      (AtEnd 'P' (e.Win) t.Fail);
 }
 
-CheckPeriod {
-  s.Rule e.Before Var e.After
-    = (Put 'H' 'A') (Put 'P' 'Z')
-      (Label (<Label s.Rule 'PERIOD'>))
-      (CompareVisible 'H' 'P'
-        (<Label s.Rule 'WIN'>) (<Label <Add s.Rule 1> 'I'>))
-      (Jump (<Label s.Rule 'PERIOD'>));
-  s.Rule e.Constant =;
+SkipSteps {
+  s.Kind t.Fail = ;
+  Const t.Fail Var e.Rest = <SkipSteps Const t.Fail e.Rest>;
+  Const t.Fail s.Char e.Rest = (Step 'H' t.Fail) <SkipSteps Const t.Fail e.Rest>;
+  Vars t.Fail Var e.Rest = (Step 'H' t.Fail) <SkipSteps Vars t.Fail e.Rest>;
+  Vars t.Fail s.Char e.Rest = <SkipSteps Vars t.Fail e.Rest>;
 }
 
-SkipConstants {
-  (e.Fail) =;
-  (e.Fail) Var e.Rest = <SkipConstants (e.Fail) e.Rest>;
-  (e.Fail) s.Char e.Rest
-    = (Step 'H' (e.Fail)) <SkipConstants (e.Fail) e.Rest>;
-}
-
-SkipGroup {
-  (e.Fail) =;
-  (e.Fail) Var e.Rest
-    = (Step 'H' (e.Fail)) <SkipGroup (e.Fail) e.Rest>;
-  (e.Fail) s.Char e.Rest = <SkipGroup (e.Fail) e.Rest>;
+MarkConstants {
+  t.Fail = ;
+  t.Fail s.Char e.Rest
+    = (Mark 'P' s.Char t.Fail) <MarkConstants t.Fail e.Rest>;
 }
 
 MarkTail {
-  s.Rule s.Position =;
-  s.Rule s.Position Var e.Rest
+  s.Rule s.Position t.Fail = ;
+  s.Rule s.Position t.Fail Var e.Rest,
+    <Label s.Rule 'M' <Symb s.Position> 'LOOP'> : e.Loop,
+    <Label s.Rule 'M' <Symb s.Position> 'END'> : e.End,
+    <Add (s.Position) 1> : s.NextPos
     = (Put 'H' 'A')
-      (Label (<Label s.Rule 'M' <Symb s.Position> 'LOOP'>))
-      (StepUntil 'H' 'Z' (<Label s.Rule 'M' <Symb s.Position> 'END'>))
-      (Step 'P' (<Label <Add s.Rule 1> 'I'>))
-      (Jump (<Label s.Rule 'M' <Symb s.Position> 'LOOP'>))
-      (Label (<Label s.Rule 'M' <Symb s.Position> 'END'>))
-      <MarkTail s.Rule <Add s.Position 1> e.Rest>;
-  s.Rule s.Position s.Char e.Rest
-    = (Mark 'P' s.Char (<Label <Add s.Rule 1> 'I'>))
-      <MarkTail s.Rule <Add s.Position 1> e.Rest>;
+      (Label (e.Loop))
+      (StepUntil 'H' 'Z' (e.End))
+      (Step 'P' t.Fail)
+      (Jump (e.Loop))
+      (Label (e.End))
+      <MarkTail s.Rule s.NextPos t.Fail e.Rest>;
+  s.Rule s.Position t.Fail s.Char e.Rest
+    = (Mark 'P' s.Char t.Fail)
+      <MarkTail s.Rule <Add (s.Position) 1> t.Fail e.Rest>;
 }
 
 Build {
-  s.Rule s.Position =;
-  s.Rule s.Position Var e.Rest
+  s.Rule s.Position = ;
+  s.Rule s.Position Var e.Rest,
+    <Label s.Rule 'B' <Symb s.Position> 'LOOP'> : e.Loop,
+    <Label s.Rule 'B' <Symb s.Position> 'END'> : e.End,
+    <Add (s.Position) 1> : s.NextPos
     = (Put 'H' 'Z')
-      (Label (<Label s.Rule 'B' <Symb s.Position> 'LOOP'>))
-      (CopyBack 'H' 'A' (<Label s.Rule 'B' <Symb s.Position> 'END'>))
-      (Jump (<Label s.Rule 'B' <Symb s.Position> 'LOOP'>))
-      (Label (<Label s.Rule 'B' <Symb s.Position> 'END'>))
-      <Build s.Rule <Add s.Position 1> e.Rest>;
+      (Label (e.Loop))
+      (CopyBack 'H' 'A' (e.End))
+      (Jump (e.Loop))
+      (Label (e.End))
+      <Build s.Rule s.NextPos e.Rest>;
   s.Rule s.Position e.Text Var e.Rest
     = (PrependText <Reverse e.Text>)
-      <Build s.Rule <Add s.Position 1> Var e.Rest>;
+      <Build s.Rule <Add (s.Position) 1> Var e.Rest>;
   s.Rule s.Position e.Text = (PrependText <Reverse e.Text>);
 }
 
 Reverse {
-  e.Input = <DoReverse () e.Input>;
+  = ;
+  t.Head e.Rest = <Reverse e.Rest> t.Head;
 }
 
-DoReverse {
-  (e.Result) = e.Result;
-  (e.Result) t.Head e.Rest = <DoReverse (t.Head e.Result) e.Rest>;
+/* Построение графа переходов состояний */
+
+Lower {
+  s.Index t.From = ;
+  s.Index t.From (Label (e.Name)) e.Rest,
+    <Named e.Name> : e.Target,
+    t.From : {
+      None = <Lower s.Index (At e.Target) e.Rest>;
+      (At e.Entry)
+        = (Edge (e.Entry) (e.Target))
+          <Lower s.Index (At e.Target) e.Rest>;
+    };
+  s.Index (At e.Entry) (Jump (e.Name)) e.Rest
+    = (Edge (e.Entry) (<Named e.Name>))
+      <Lower s.Index None e.Rest>;
+  s.Index (At e.Entry) (Publish) e.Rest
+    = (Publish (e.Entry))
+      <Lower s.Index None e.Rest>;
+  s.Index (At e.Entry) (AtEnd s.Marker t.Yes t.No) e.Rest
+    = (Call (e.Entry) (('ATEND') s.Marker)
+        <Branch ('Y') t.Yes> <Branch ('N') t.No>)
+      <Lower s.Index None e.Rest>;
+  s.Index (At e.Entry) t.Instruction e.Rest,
+    '@Q' <Symb s.Index> ';' : e.Next,
+    <Add (s.Index) 1> : s.NextIndex
+    = <Instruction (e.Entry) (e.Next) t.Instruction>
+      <Lower s.NextIndex (At e.Next) e.Rest>;
 }
+
+Instruction {
+  (e.Entry) (e.Next) (Put s.Marker s.Target)
+    = (Call (e.Entry) (('PUT') s.Marker s.Target) (('OK') (e.Next)));
+  (e.Entry) (e.Next) (Unmark)
+    = (Call (e.Entry) (('UNMARK')) (('OK') (e.Next)));
+  (e.Entry) (e.Next) (PrependText e.Text)
+    = (Call (e.Entry) (('PREPENDTEXT') e.Text) (('OK') (e.Next)));
+  (e.Entry) (e.Next) (Step s.Marker t.Fail)
+    = (Call (e.Entry) (('STEP') s.Marker)
+        <Branch ('ZERO') t.Fail> (('OK') (e.Next)));
+  (e.Entry) (e.Next) (StepUntil s.Marker s.Bound (e.End))
+    = (Call (e.Entry) (('STEPUNTIL') s.Marker s.Bound)
+        (('ZERO') (<Named e.End>)) (('OK') (e.Next)));
+  (e.Entry) (e.Next) (Mark s.Marker s.Char t.Fail)
+    = (Call (e.Entry) (('MARK') s.Marker s.Char)
+        <Branch ('FAIL') t.Fail> (('OK') (e.Next)));
+  (e.Entry) (e.Next) (CompareVisible s.First s.Second (e.End) t.Fail)
+    = (Call (e.Entry) (('COMPARE') s.First s.Second)
+        (('ZERO') (<Named e.End>)) <Branch ('FAIL') t.Fail> (('OK') (e.Next)));
+  (e.Entry) (e.Next) (CopyBack s.Marker s.Bound (e.End))
+    = (Call (e.Entry) (('READBACKUNTIL') s.Marker s.Bound)
+        (('ZERO') (<Named e.End>)) <Carried (e.Entry) <Letters>>)
+      <PrependCalls (e.Entry) (e.Next) <Letters>>;
+}
+
+Branch {
+  (e.Status) None = ;
+  (e.Status) (e.Name) = ((e.Status) (<Named e.Name>));
+}
+
+Carried {
+  (e.Entry) = ;
+  (e.Entry) s.Char e.Rest,
+    'C' <Upper s.Char> : e.Code
+    = ((e.Code) (<Phase (e.Entry) e.Code>))
+      <Carried (e.Entry) e.Rest>;
+}
+
+PrependCalls {
+  (e.Entry) (e.Next) = ;
+  (e.Entry) (e.Next) s.Char e.Rest,
+    <Phase (e.Entry) 'C' <Upper s.Char>> : e.State
+    = (Call (e.State) (('PREPENDTEXT') s.Char) (('OK') (e.Next)))
+      <PrependCalls (e.Entry) (e.Next) e.Rest>;
+}
+
+/* Генерация правил SRS и операций над словом и метками */
 
 Generate {
-  s.Start e.Graph
+  (e.Rules) e.Graph,
+    <Unique () <UsedTagLetters e.Graph>> : e.TagLetters,
+    <TagsFor e.TagLetters> : e.UsedTags,
+    <Letters> e.UsedTags : e.Symbols,
+    <Unique () <UsedReturns e.Graph>> : e.Returns,
+    <Unique () <Used e.Graph>> : e.Ops
     = <PrintRules
-        (<UnusedTags (<UsedTagLetters e.Graph>) (<Letters>) <Tags>>)
-        <Envelope s.Start> <EmitGraph e.Graph>
-        <Procedures () <Used e.Graph>> <Returns>
+        <Envelope (e.Rules) (e.Symbols)>
+        <EmitGraph e.Graph>
+        <Procedures (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) e.Ops>
+        <Returns (e.Symbols) e.Returns>
       >;
 }
 
-Rule {
-  (e.Left) (e.Right) = ((e.Left) (e.Right));
+Envelope {
+  (e.Rules) (e.Symbols),
+    <ForChars (Right '@INIT;') <Letters>>
+    <Rule ('@INIT;$') ('@INITBACK;#$')>
+    <ForChars (Left '@INITBACK;') <Letters>>
+    <Rule ('!@INITBACK;') ('!' <Named <Label 0 'I'>> ':')>
+    <ForChars (Erase '@ERASE;') e.Symbols <Marks>>
+    <Rule ('!@ERASE;#') ('^')> : e.Tail,
+    <Leading e.Rules> : {
+      Any = <Rule ('^') ('!@INIT;')> e.Tail;
+      e.Chars = <ForChars (Guard) <Unique () e.Chars>> e.Tail;
+    };
 }
 
-UsedTagLetters {
-  =;
-  (Call (e.Entry) (Mark s.Marker s.Char) e.Cases) e.Rest
-    = s.Char <UsedTagLetters e.Rest>;
-  t.Other e.Rest = <UsedTagLetters e.Rest>;
+Leading {
+  = ;
+  ((Var e.Left) (e.Right)) e.Rest = Any;
+  (() (e.Right)) e.Rest, <Leading e.Rest> : {
+    Any = Any;
+    e.Chars = '$' e.Chars;
+  };
+  ((s.Char e.Left) (e.Right)) e.Rest, <Leading e.Rest> : {
+    Any = Any;
+    e.Chars = s.Char e.Chars;
+  };
 }
 
-UnusedTags {
-  (e.UsedLetters) () =;
-  (e.UsedLetters) (s.Char e.Letters) s.Tag e.Tags,
-    e.UsedLetters : e.UsedLetters-B s.Char e.UsedLetters-E
-    = <UnusedTags (e.UsedLetters) (e.Letters) e.Tags>;
-  (e.UsedLetters) (s.Char e.Letters) s.Tag e.Tags
-    = s.Tag <UnusedTags (e.UsedLetters) (e.Letters) e.Tags>;
+EmitGraph {
+  = ;
+  (Edge (e.From) (e.To)) e.Rest
+    = <Rule ('!' e.From ':') ('!' e.To ':')> <EmitGraph e.Rest>;
+  (Publish (e.Entry)) e.Rest
+    = <Rule ('!' e.Entry ':') ('!@ERASE;')> <EmitGraph e.Rest>;
+  (Call (e.Entry) t.Operation e.Cases) e.Rest,
+    <Phase (e.Entry) 'K'> : e.Cont
+    = <Rule ('!' e.Entry ':') ('!' e.Cont ':' <Proc t.Operation>)>
+      <Dispatch (e.Cont) e.Cases>
+      <EmitGraph e.Rest>;
 }
 
-PhysicalSymbols {
-  =;
-  '@' e.Name ';' e.Rest = <PhysicalSymbols e.Rest>;
-  s.Char e.Rest = s.Char <PhysicalSymbols e.Rest>;
+Dispatch {
+  (e.Continuation) = ;
+  (e.Continuation) ((e.Result) (e.Target)) e.Rest
+    = <Rule ('!' e.Continuation '@RET-' e.Result ';') ('!' e.Target)>
+      <Dispatch (e.Continuation) e.Rest>;
 }
 
-PrintRules {
-  (e.UnusedTags) =;
-  (e.UnusedTags) ((e.Left) (e.Right)) e.Rest,
-    <PhysicalSymbols e.Left> : e.Before s.Tag e.After,
-    e.UnusedTags : e.UnusedTags-B s.Tag e.UnusedTags-E
-    = <PrintRules (e.UnusedTags) e.Rest>;
-  (e.UnusedTags) ((e.Left) (e.Right)) e.Rest
-    = <Prout e.Left ' -> ' e.Right> <PrintRules (e.UnusedTags) e.Rest>;
+Procedures {
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) = ;
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) t.Operation e.Rest
+    = <Procedure (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns)
+        (<Proc t.Operation>) t.Operation>
+      <Procedures (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) e.Rest>;
 }
+
+Procedure {
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('STEP') s.Marker),
+    <Phase (e.Cursor) 'GAP'> : e.Gap,
+    <OpenGap (e.Symbols) (e.Cursor) (e.Gap) s.Marker ()>
+    <ForChars (Step (e.Gap) s.Marker ('OK')) e.Symbols> : e.Base,
+    e.Returns : {
+      e.Before ('ZERO') e.After
+        = e.Base <Rule (e.Gap '#') (s.Marker '@RET-ZERO;#')>;
+      e.Other = e.Base;
+    };
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('COMPARE') s.First s.Second),
+    <Phase (e.Cursor) 'GAP'> : e.Gap
+    = <OpenGap (e.Symbols) (e.Cursor) (e.Gap) s.Second (e.UsedTags)>
+      <Rule (e.Gap '#') (s.Second '@RET-ZERO;#')>
+      <CompareLetters (e.UsedTags) (e.Symbols) (e.Returns)
+        (e.Cursor) (e.Gap) s.First s.Second <Letters>>;
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('MARK') s.Marker s.Char),
+    <Phase (e.Cursor) 'GAP'> : e.Gap,
+    <OpenGap (e.Symbols) (e.Cursor) (e.Gap) s.Marker ()>
+    <Rule (e.Gap s.Char) (<TagOf s.Char> s.Marker '@RET-OK;')> : e.Base,
+    e.Returns : {
+      e.Before ('FAIL') e.After
+        = e.Base
+          <ForChars (Step (e.Gap) s.Marker ('FAIL')) <Without s.Char <Letters>>>
+          <Rule (e.Gap '#') (s.Marker '@RET-FAIL;#')>;
+      e.Other = e.Base;
+    };
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('ATEND') s.Marker),
+    <Phase (e.Cursor) 'GAP'> : e.Gap,
+    <Seek (e.Symbols) (e.Cursor) s.Marker>
+    <Rule (e.Cursor s.Marker) (s.Marker e.Gap)>
+    <ForChars (Right e.Gap) <Marks>>
+    <ForChars (Answer (e.Gap) ('Y')) '#'> : e.Base,
+    e.Returns : {
+      e.Before ('N') e.After
+        = e.Base <ForChars (Answer (e.Gap) ('N')) e.Symbols>;
+      e.Other = e.Base;
+    };
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('PUT') s.Marker s.Target),
+    <Phase (e.Cursor) 'BACK'> : e.Back,
+    <Seek (e.Symbols) (e.Cursor) s.Marker>
+    <Rule (e.Cursor s.Marker) (e.Back)>
+    <Rule (e.Cursor '#') (e.Back '#')>
+    <ForChars (Left e.Back) e.Symbols <Marks>> : e.Base,
+    s.Target : {
+      '!' = e.Base <Rule (':' e.Back) (':' s.Marker '@RET-OK;')>;
+      s.Other,
+        <Phase (e.Back) 'FIND'> : e.Find
+        = e.Base
+          <Rule (':' e.Back) (':' e.Find)>
+          <Seek (e.Symbols) (e.Find) s.Other>
+          <Rule (e.Find s.Other) (s.Marker s.Other '@RET-OK;')>;
+    };
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('STEPUNTIL') s.Marker s.Bound),
+    <Phase (e.Cursor) 'LEFT'> : e.Left,
+    <Phase (e.Cursor) 'GAP'> : e.Gap
+    = <Seek (e.Symbols) (e.Cursor) s.Marker>
+      <Rule (e.Cursor s.Marker) (e.Left)>
+      <ForChars (Left e.Left) <Marks>>
+      <ForChars (TurnL (e.Left) (e.Gap)) ':' e.Symbols>
+      <ForChars (Right e.Gap) <Without s.Bound <Marks>>>
+      <Rule (e.Gap s.Bound) (s.Marker s.Bound '@RET-ZERO;')>
+      <ForChars (Step (e.Gap) s.Marker ('OK')) e.Symbols>;
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('READBACKUNTIL') s.Marker s.Bound),
+    <Phase (e.Cursor) 'RIGHT'> : e.Right,
+    <Phase (e.Cursor) 'GAP'> : e.Gap
+    = <Seek (e.Symbols) (e.Cursor) s.Marker>
+      <Rule (e.Cursor s.Marker) (e.Right)>
+      <ForChars (Right e.Right) <Marks>>
+      <ForChars (TurnR (e.Right) (e.Gap)) e.Symbols '#'>
+      <ForChars (Left e.Gap) <Without s.Bound <Marks>>>
+      <Rule (s.Bound e.Gap) (s.Bound s.Marker '@RET-ZERO;')>
+      <ForChars (Back (e.Gap) s.Marker) <Letters>>;
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('UNMARK'))
+    = <ForChars (Right e.Cursor) <Letters> <Marks>>
+      <ForChars (Unmark e.Cursor) e.TagLetters>
+      <Rule (e.Cursor '#') ('@RET-OK;#')>;
+  (e.TagLetters) (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (('PREPENDTEXT') e.Text)
+    = <ForChars (Right e.Cursor) e.Symbols <Marks>>
+      <Rule (e.Cursor '#') ('@RET-OK;#' e.Text)>;
+}
+
+OpenGap {
+  (e.Symbols) (e.Cursor) (e.Gap) s.Marker (e.Extra)
+    = <Seek (e.Symbols) (e.Cursor) s.Marker>
+      <Rule (e.Cursor s.Marker) (e.Gap)>
+      <ForChars (Right e.Gap) <Marks> e.Extra>;
+}
+
+CompareLetters {
+  (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (e.Gap) s.First s.Second = ;
+  (e.UsedTags) (e.Symbols) (e.Returns) (e.Cursor) (e.Gap) s.First s.Second s.Char e.Rest,
+    <Upper s.Char> : s.Up,
+    <Phase (e.Cursor) 'B' s.Up> : e.Back,
+    <Phase (e.Cursor) 'C' s.Up> : e.Check,
+    <Rule (e.Gap s.Char) (e.Back s.Char s.Second)>
+    <ForChars (Left e.Back) e.Symbols <Without s.First <Marks>>>
+    <Rule (s.First e.Back) (e.Check)>
+    <ForChars (Right e.Check) <Marks> e.UsedTags>
+    <Rule (e.Check s.Char) (s.Char s.First '@RET-OK;')> : e.Base,
+    <CompareLetters (e.UsedTags) (e.Symbols) (e.Returns)
+      (e.Cursor) (e.Gap) s.First s.Second e.Rest> : e.Next,
+    e.Returns : {
+      e.Before ('FAIL') e.After
+        = e.Base
+          <ForChars (Step (e.Check) s.First ('FAIL')) <Without s.Char <Letters>>>
+          e.Next;
+      e.Other = e.Base e.Next;
+    };
+}
+
+Seek {
+  (e.Symbols) (e.Cursor) s.Marker
+    = <ForChars (Right e.Cursor) e.Symbols <Without s.Marker <Marks>>>;
+}
+
+ForChars {
+  t.Spec = ;
+  t.Spec s.Char e.Rest
+    = <CharRule t.Spec s.Char> <ForChars t.Spec e.Rest>;
+}
+
+CharRule {
+  (Guard) s.Char = <Rule ('^' s.Char) ('!@INIT;' s.Char)>;
+  (Right e.Cur) s.Char = <Rule (e.Cur s.Char) (s.Char e.Cur)>;
+  (Left e.Cur) s.Char = <Rule (s.Char e.Cur) (e.Cur s.Char)>;
+  (Erase e.Cur) s.Char = <Rule (e.Cur s.Char) (e.Cur)>;
+  (Step (e.Cur) s.Mark (e.Res)) s.Char
+    = <Rule (e.Cur s.Char) (s.Char s.Mark '@RET-' e.Res ';')>;
+  (Back (e.Cur) s.Mark) s.Char
+    = <Rule (s.Char e.Cur) (s.Mark '@RET-C' <Upper s.Char> ';' s.Char)>;
+  (Answer (e.Cur) (e.Res)) s.Char
+    = <Rule (e.Cur s.Char) ('@RET-' e.Res ';' s.Char)>;
+  (TurnL (e.From) (e.To)) s.Char = <Rule (s.Char e.From) (s.Char e.To)>;
+  (TurnR (e.From) (e.To)) s.Char = <Rule (e.From s.Char) (e.To s.Char)>;
+  (Unmark e.Cur) s.Char = <Rule (e.Cur <TagOf s.Char>) (s.Char e.Cur)>;
+}
+
+Returns {
+  (e.Symbols) = ;
+  (e.Symbols) (e.Status) e.Rest,
+    '@RET-' e.Status ';' : e.Token
+    = <ForChars (Left e.Token) e.Symbols <Marks>>
+      <Rule (':' e.Token) (e.Token ':')>
+      <Returns (e.Symbols) e.Rest>;
+}
+
+/* Алфавит, таблицы и вспомогательные функции */
 
 Letters {
   = 'abcdefghijklmnopqrstuvwxyz';
 }
 
-Tags {
-  = 'BCDEFGIJKLMNOQRSTUVWXY0123';
+UpperLetters {
+  = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 }
 
 Marks {
   = 'AZPH';
 }
 
-Symbols {
-  = <Letters> <Tags>;
+TagTable {
+  = ('a' 'B') ('b' 'C') ('c' 'D') ('d' 'E') ('e' 'F') ('f' 'G')
+    ('g' 'I') ('h' 'J') ('i' 'K') ('j' 'L') ('k' 'M') ('l' 'N')
+    ('m' 'O') ('n' 'Q') ('o' 'R') ('p' 'S') ('q' 'T') ('r' 'U')
+    ('s' 'V') ('t' 'W') ('u' 'X') ('v' 'Y') ('w' '0') ('x' '1')
+    ('y' '2') ('z' '3');
 }
 
-State {
-  s.Index = '@Q' <Symb s.Index> ';';
+TagOf {
+  s.Char, <TagTable> : e.Before (s.Char s.Tag) e.After = s.Tag;
+}
+
+TagsFor {
+  = ;
+  s.Char e.Rest = <TagOf s.Char> <TagsFor e.Rest>;
+}
+
+Without {
+  s.Char e.Before s.Char e.After = e.Before <Without s.Char e.After>;
+  s.Char e.Rest = e.Rest;
+}
+
+Unique {
+  (e.Seen) = e.Seen;
+  (e.Seen) t.Item e.Rest,
+    e.Seen : e.Before t.Item e.After
+    = <Unique (e.Seen) e.Rest>;
+  (e.Seen) t.Item e.Rest
+    = <Unique (e.Seen t.Item) e.Rest>;
+}
+
+Used {
+  = ;
+  (Call (e.Entry) t.Operation e.Cases) e.Rest = t.Operation <Used e.Rest>;
+  t.Other e.Rest = <Used e.Rest>;
+}
+
+UsedTagLetters {
+  = ;
+  (Call (e.Entry) (('MARK') s.Marker s.Char) e.Cases) e.Rest
+    = s.Char <UsedTagLetters e.Rest>;
+  t.Other e.Rest = <UsedTagLetters e.Rest>;
+}
+
+UsedReturns {
+  = ;
+  (Call (e.Entry) t.Operation ((e.Status) (e.Target)) e.Cases) e.Rest
+    = (e.Status) <UsedReturns (Call (e.Entry) t.Operation e.Cases) e.Rest>;
+  t.Other e.Rest = <UsedReturns e.Rest>;
+}
+
+Label {
+  s.Rule e.Phase = 'R' <Symb s.Rule> e.Phase;
 }
 
 Named {
@@ -232,335 +594,21 @@ Phase {
 }
 
 Proc {
-  (s.Kind e.Args) = '@OP-' <Upper <Explode s.Kind>> <Args e.Args> ';';
+  ((e.Kind) e.Args) = '@OP-' e.Kind <Args e.Args> ';';
 }
 
 Args {
-  =;
+  = ;
   '!' e.Rest = '-HOME' <Args e.Rest>;
   s.Char e.Rest = '-' <Upper s.Char> <Args e.Rest>;
 }
 
-Lower {
-  s.Index =;
-  s.Index t.Instruction e.Rest
-    = <Instruction (<State s.Index>) (<State <Add s.Index 1>>) t.Instruction>
-      <Lower <Add s.Index 1> e.Rest>;
+Rule {
+  (e.Left) (e.Right) = ((e.Left) (e.Right));
 }
 
-Instruction {
-  (e.Entry) (e.Next) (Label (e.Name))
-    = (Edge (e.Entry) (<Named e.Name>))
-      (Edge (<Named e.Name>) (e.Next));
-  (e.Entry) (e.Next) (Jump (e.Name))
-    = (Edge (e.Entry) (<Named e.Name>));
-  (e.Entry) (e.Next) (Publish) = (Publish (e.Entry));
-  (e.Entry) (e.Next) (Put s.Marker s.Target)
-    = (Call (e.Entry) (Put s.Marker s.Target) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (Unmark)
-    = (Call (e.Entry) (Unmark) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (PrependText e.Text)
-    = (Call (e.Entry) (PrependText e.Text) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (Step s.Marker (e.Empty))
-    = (Call (e.Entry) (Step s.Marker)
-        (('ZERO') (<Named e.Empty>)) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (StepUntil s.Marker s.Bound (e.End))
-    = (Call (e.Entry) (StepUntil s.Marker s.Bound)
-        (('ZERO') (<Named e.End>)) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (Mark s.Marker s.Char (e.Fail))
-    = (Call (e.Entry) (Mark s.Marker s.Char)
-        (('FAIL') (<Named e.Fail>)) (('OK') (e.Next)));
-  (e.Entry) (e.Next) (AtEnd s.Marker (e.Yes) (e.No))
-    = (Call (e.Entry) (AtEnd s.Marker)
-        (('Y') (<Named e.Yes>)) (('N') (<Named e.No>)));
-  (e.Entry) (e.Next) (CompareVisible s.First s.Second (e.End) (e.Fail))
-    = (Call (e.Entry) (ReadVisible s.Second)
-        (('ZERO') (<Named e.End>)) <Carried (e.Entry) <Letters>>)
-      <CompareCalls (e.Entry) (e.Next) (<Named e.Fail>) s.First <Letters>>;
-  (e.Entry) (e.Next) (CopyBack s.Marker s.Bound (e.End))
-    = (Call (e.Entry) (ReadBackUntil s.Marker s.Bound)
-        (('ZERO') (<Named e.End>)) <Carried (e.Entry) <Letters>>)
-      <PrependCalls (e.Entry) (e.Next) <Letters>>;
-}
-
-Expected {
-  s.Char (e.Yes) (e.No) =;
-  s.Char (e.Yes) (e.No) s.Char e.Rest
-    = (('C' <Upper s.Char>) (e.Yes)) <Expected s.Char (e.Yes) (e.No) e.Rest>;
-  s.Expected (e.Yes) (e.No) s.Char e.Rest
-    = (('C' <Upper s.Char>) (e.No))
-      <Expected s.Expected (e.Yes) (e.No) e.Rest>;
-}
-
-Carried {
-  (e.Entry) =;
-  (e.Entry) s.Char e.Rest
-    = (('C' <Upper s.Char>) (<Phase (e.Entry) 'C' <Upper s.Char>>))
-      <Carried (e.Entry) e.Rest>;
-}
-
-CompareCalls {
-  (e.Entry) (e.Next) (e.Fail) s.Marker =;
-  (e.Entry) (e.Next) (e.Fail) s.Marker s.Char e.Rest
-    = (Call (<Phase (e.Entry) 'C' <Upper s.Char>>) (ReadVisible s.Marker)
-        (('ZERO') (e.Fail)) <Expected s.Char (e.Next) (e.Fail) <Letters>>)
-      <CompareCalls (e.Entry) (e.Next) (e.Fail) s.Marker e.Rest>;
-}
-
-PrependCalls {
-  (e.Entry) (e.Next) =;
-  (e.Entry) (e.Next) s.Char e.Rest
-    = (Call (<Phase (e.Entry) 'C' <Upper s.Char>>) (PrependText s.Char)
-        (('OK') (e.Next)))
-      <PrependCalls (e.Entry) (e.Next) e.Rest>;
-}
-
-EmitGraph {
-  =;
-  (Edge (e.From) (e.To)) e.Rest
-    = <Rule ('!' e.From ':') ('!' e.To ':')> <EmitGraph e.Rest>;
-  (Publish (e.Entry)) e.Rest
-    = <Rule ('!' e.Entry ':') ('!@ERASE;')> <EmitGraph e.Rest>;
-  (Call (e.Entry) t.Operation e.Cases) e.Rest
-    = <Rule ('!' e.Entry ':')
-        ('!' <Phase (e.Entry) 'K'> ':' <Proc t.Operation>)>
-      <Dispatch (<Phase (e.Entry) 'K'>) e.Cases> <EmitGraph e.Rest>;
-}
-
-Dispatch {
-  (e.Continuation) =;
-  (e.Continuation) ((e.Result) (e.Target)) e.Rest
-    = <Rule ('!' e.Continuation '@RET-' e.Result ';') ('!' e.Target)>
-      <Dispatch (e.Continuation) e.Rest>;
-}
-
-Used {
-  =;
-  (Call (e.Entry) t.Operation e.Cases) e.Rest = t.Operation <Used e.Rest>;
-  t.Other e.Rest = <Used e.Rest>;
-}
-
-Procedures {
-  (e.Seen) =;
-  (e.Seen) t.Operation e.Rest,
-    e.Seen : e.Before t.Operation e.After
-    = <Procedures (e.Seen) e.Rest>;
-  (e.Seen) t.Operation e.Rest
-    = <Procedure (<Proc t.Operation>) t.Operation>
-      <Procedures (e.Seen t.Operation) e.Rest>;
-}
-
-Walk {
-  s.Direction (e.Cursor) =;
-  Right (e.Cursor) s.Char e.Rest
-    = <Rule (e.Cursor s.Char) (s.Char e.Cursor)>
-      <Walk Right (e.Cursor) e.Rest>;
-  Left (e.Cursor) s.Char e.Rest
-    = <Rule (s.Char e.Cursor) (e.Cursor s.Char)>
-      <Walk Left (e.Cursor) e.Rest>;
-}
-
-Without {
-  s.Char =;
-  s.Char s.Char e.Rest = <Without s.Char e.Rest>;
-  s.Char s.Other e.Rest = s.Other <Without s.Char e.Rest>;
-}
-
-Seek {
-  (e.Cursor) s.Marker
-    = <Walk Right (e.Cursor) <Symbols> <Without s.Marker <Marks>>>;
-}
-
-Procedure {
-  (e.Cursor) (Step s.Marker)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'GAP'>)>
-      <Walk Right (<Phase (e.Cursor) 'GAP'>) <Marks>>
-      <StepSymbols (<Phase (e.Cursor) 'GAP'>) s.Marker <Symbols>>
-      <Rule (<Phase (e.Cursor) 'GAP'> '#') (s.Marker '@RET-ZERO;#')>;
-  (e.Cursor) (ReadVisible s.Marker)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'GAP'>)>
-      <Walk Right (<Phase (e.Cursor) 'GAP'>) <Marks> <Tags>>
-      <ReadLetters (<Phase (e.Cursor) 'GAP'>) s.Marker <Letters>>
-      <Rule (<Phase (e.Cursor) 'GAP'> '#') (s.Marker '@RET-ZERO;#')>;
-  (e.Cursor) (Mark s.Marker s.Char)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'GAP'>)>
-      <Walk Right (<Phase (e.Cursor) 'GAP'>) <Marks>>
-      <MarkSymbols (<Phase (e.Cursor) 'GAP'>) s.Marker s.Char
-        (<Letters>) <Tags>>
-      <Rule (<Phase (e.Cursor) 'GAP'> '#') (s.Marker '@RET-FAIL;#')>;
-  (e.Cursor) (AtEnd s.Marker)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (s.Marker <Phase (e.Cursor) 'GAP'>)>
-      <Walk Right (<Phase (e.Cursor) 'GAP'>) <Marks>>
-      <Answer (<Phase (e.Cursor) 'GAP'>) ('N') <Symbols>>
-      <Answer (<Phase (e.Cursor) 'GAP'>) ('Y') '#'>;
-  (e.Cursor) (Put s.Marker s.Target)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'BACK'>)>
-      <Rule (e.Cursor '#') (<Phase (e.Cursor) 'BACK'> '#')>
-      <Walk Left (<Phase (e.Cursor) 'BACK'>) <Symbols> <Marks>>
-      <PutTarget (<Phase (e.Cursor) 'BACK'>) s.Marker s.Target>;
-  (e.Cursor) (StepUntil s.Marker s.Bound)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'LEFT'>)>
-      <Walk Left (<Phase (e.Cursor) 'LEFT'>) <Marks>>
-      <TurnGap (<Phase (e.Cursor) 'LEFT'>) (<Phase (e.Cursor) 'GAP'>)
-        ':' <Symbols>>
-      <Walk Right (<Phase (e.Cursor) 'GAP'>) <Without s.Bound <Marks>>>
-      <Rule (<Phase (e.Cursor) 'GAP'> s.Bound)
-        (s.Marker s.Bound '@RET-ZERO;')>
-      <StepSymbols (<Phase (e.Cursor) 'GAP'>) s.Marker <Symbols>>;
-  (e.Cursor) (ReadBackUntil s.Marker s.Bound)
-    = <Seek (e.Cursor) s.Marker>
-      <Rule (e.Cursor s.Marker) (<Phase (e.Cursor) 'RIGHT'>)>
-      <Walk Right (<Phase (e.Cursor) 'RIGHT'>) <Marks>>
-      <TurnBackGap (<Phase (e.Cursor) 'RIGHT'>)
-        (<Phase (e.Cursor) 'GAP'>) <Symbols> '#'>
-      <Walk Left (<Phase (e.Cursor) 'GAP'>) <Without s.Bound <Marks>>>
-      <Rule (s.Bound <Phase (e.Cursor) 'GAP'>)
-        (s.Bound s.Marker '@RET-ZERO;')>
-      <BackSymbols (<Phase (e.Cursor) 'GAP'>) s.Marker
-        (<Letters>) <Tags>>;
-  (e.Cursor) (Unmark)
-    = <Walk Right (e.Cursor) <Letters> <Marks>>
-      <UnmarkSymbols (e.Cursor) (<Letters>) <Tags>>
-      <Rule (e.Cursor '#') ('@RET-OK;#')>;
-  (e.Cursor) (PrependText e.Text)
-    = <Walk Right (e.Cursor) <Symbols> <Marks>>
-      <Rule (e.Cursor '#') ('@RET-OK;#' e.Text)>;
-}
-
-StepSymbols {
-  (e.Cursor) s.Marker =;
-  (e.Cursor) s.Marker s.Char e.Rest
-    = <Rule (e.Cursor s.Char) (s.Char s.Marker '@RET-OK;')>
-      <StepSymbols (e.Cursor) s.Marker e.Rest>;
-}
-
-MarkSymbols {
-  (e.Cursor) s.Marker s.Expected () =;
-  (e.Cursor) s.Marker s.Char (s.Char e.Letters) s.Tag e.Tags
-    = <Rule (e.Cursor s.Char) (s.Tag s.Marker '@RET-OK;')>
-      <MarkSymbols (e.Cursor) s.Marker s.Char (e.Letters) e.Tags>;
-  (e.Cursor) s.Marker s.Expected (s.Char e.Letters) s.Tag e.Tags
-    = <Rule (e.Cursor s.Char) (s.Char s.Marker '@RET-FAIL;')>
-      <MarkSymbols (e.Cursor) s.Marker s.Expected (e.Letters) e.Tags>;
-}
-
-UnmarkSymbols {
-  (e.Cursor) () =;
-  (e.Cursor) (s.Char e.Letters) s.Tag e.Tags
-    = <Rule (e.Cursor s.Tag) (s.Char e.Cursor)>
-      <UnmarkSymbols (e.Cursor) (e.Letters) e.Tags>;
-}
-
-BackSymbols {
-  (e.Cursor) s.Marker () =;
-  (e.Cursor) s.Marker (s.Char e.Letters) s.Tag e.Tags
-    = <Rule (s.Char e.Cursor)
-        (s.Marker '@RET-C' <Upper s.Char> ';' s.Char)>
-      <BackSymbols (e.Cursor) s.Marker (e.Letters) e.Tags>;
-}
-
-TurnBackGap {
-  (e.Right) (e.Left) =;
-  (e.Right) (e.Left) s.Char e.Rest
-    = <Rule (e.Right s.Char) (e.Left s.Char)>
-      <TurnBackGap (e.Right) (e.Left) e.Rest>;
-}
-
-PutTarget {
-  (e.Back) s.Marker '!'
-    = <Rule (':' e.Back) (':' s.Marker '@RET-OK;')>;
-  (e.Back) s.Marker s.Target,
-    <Phase (e.Back) 'FIND'> : e.Find
-    = <Rule (':' e.Back) (':' e.Find)>
-      <Seek (e.Find) s.Target>
-      <Rule (e.Find s.Target) (s.Marker s.Target '@RET-OK;')>;
-}
-
-ReadLetters {
-  (e.Cursor) s.Marker =;
-  (e.Cursor) s.Marker s.Char e.Rest
-    = <Rule (e.Cursor s.Char) (s.Char s.Marker '@RET-C' <Upper s.Char> ';')>
-      <ReadLetters (e.Cursor) s.Marker e.Rest>;
-}
-
-Answer {
-  (e.Cursor) (e.Result) =;
-  (e.Cursor) (e.Result) s.Char e.Rest
-    = <Rule (e.Cursor s.Char) ('@RET-' e.Result ';' s.Char)>
-      <Answer (e.Cursor) (e.Result) e.Rest>;
-}
-
-TurnGap {
-  (e.Left) (e.Right) =;
-  (e.Left) (e.Right) s.Char e.Rest
-    = <Rule (s.Char e.Left) (s.Char e.Right)>
-      <TurnGap (e.Left) (e.Right) e.Rest>;
-}
-
-Erase {
-  (e.Cursor) =;
-  (e.Cursor) s.Char e.Rest
-    = <Rule (e.Cursor s.Char) (e.Cursor)> <Erase (e.Cursor) e.Rest>;
-}
-
-Return {
-  (e.Status)
-    = <Walk Left ('@RET-' e.Status ';') <Symbols> <Marks>>
-      <Rule (':' '@RET-' e.Status ';') ('@RET-' e.Status ';' ':')>;
-}
-
-Returns {
-  = <Return ('OK')> <Return ('Y')> <Return ('N')> <Return ('ZERO')>
-      <Return ('FAIL')> <LetterReturns <Letters>>;
-}
-
-LetterReturns {
-  =;
-  s.Char e.Rest = <Return ('C' <Upper s.Char>)> <LetterReturns e.Rest>;
-}
-
-Envelope {
-  s.Start
-    = <Rule ('^') ('!@INIT;')>
-      <Walk Right ('@INIT;') <Letters>>
-      <Rule ('@INIT;$') ('@INITBACK;#$')>
-      <Walk Left ('@INITBACK;') <Letters>>
-      <Rule ('!@INITBACK;') ('!' <State s.Start> ':')>
-      <Erase ('@ERASE;') <Symbols> <Marks>>
-      <Rule ('!@ERASE;#') ('^')>;
-}
-
-PruneRules {
-  e.Rules = <DoPruneRules () e.Rules>;
-}
-
-DoPruneRules {
-  (e.Kept) = e.Kept;
-
-  (e.Kept) ((e.Left) (e.Right)) e.Rest,
-    e.Kept : e.Before ((e.Left) (e.EarlierRight)) e.After
-    = <DoPruneRules (e.Kept) e.Rest>;
-
-  (e.Kept) ((e.Left) (e.Right)) e.Rest,
-    e.Kept : e.Before ((e.Prefix Var e.Suffix) (e.EarlierRight)) e.After,
-    e.Left : e.Prefix e.Value e.Unused,
-    <PruneRules-Substitute (e.Value) e.Prefix Var e.Suffix> : e.Left
-    = <DoPruneRules (e.Kept) e.Rest>;
-
-  (e.Kept) t.Rule e.Rest
-    = <DoPruneRules (e.Kept t.Rule) e.Rest>;
-}
-
-PruneRules-Substitute {
-  (e.Value) =;
-  (e.Value) Var e.Rest
-    = e.Value <PruneRules-Substitute (e.Value) e.Rest>;
-  (e.Value) s.Letter e.Rest
-    = s.Letter <PruneRules-Substitute (e.Value) e.Rest>;
+PrintRules {
+  = ;
+  ((e.Left) (e.Right)) e.Rest
+    = <Prout e.Left ' -> ' e.Right> <PrintRules e.Rest>;
 }
